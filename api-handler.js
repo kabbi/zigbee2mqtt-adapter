@@ -141,7 +141,7 @@ class Zigbee2MQTTHandler extends APIHandler {
 						if (this.config.debug) {
 							console.log("map update delayed");
 						}
-						this.map = 'digraph G { "Breathe in" -> "Breathe out" "Breathe out" -> "Relax"}';
+						// Keep the last real map (this.map), so the UI doesn't lose it when a request comes too soon.
 						return new APIResponse({
 							status: 200,
 							contentType: 'application/json',
@@ -203,7 +203,7 @@ class Zigbee2MQTTHandler extends APIHandler {
 							const usb_devices_before = require('child_process').execSync('ls -1 /dev/serial/by-id').toString();
 							if (typeof usb_devices_before == 'string'){
 								this.adapter.usb_devices_before = usb_devices_before;
-								if(this.DEBUG){
+								if(this.config.debug){
 									console.log("this.adapter.usb_devices_before is now: ", this.adapter.usb_devices_before);
 								}
 								state = true;
@@ -237,13 +237,13 @@ class Zigbee2MQTTHandler extends APIHandler {
 								for (const i in usb_devices_after_lines) {
 									let line = usb_devices_after_lines[i].replace(/[\r\n]/g, '');
 									line = line.trim();
-									if (this.DEBUG) {
+									if (this.config.debug) {
 										console.log("find_usb_stick_after:  line: ", line);
 									}
 									if (line.length > 5 && line.indexOf(' ') == -1 && this.adapter.usb_devices_before.indexOf(line) == -1){
 										this.adapter.persistent_data['radio_serial_port'] = line;
 										this.adapter.save_persistent_data();
-										if (this.DEBUG) {
+										if (this.config.debug) {
 											console.log("find_usb_stick_after:  FOUND NEW RADIO SERIAL PORT: ", line);
 										}
 										this.adapter.sendPairingPrompt("New USB device detected");
@@ -281,23 +281,22 @@ class Zigbee2MQTTHandler extends APIHandler {
 					this.adapter.persistent_data['radio_serial_port'] = null;
 					this.adapter.save_persistent_data();
 
-					this.stop_zigbee2mqtt()
-					.then(() => {
+					try{
+						this.adapter.stop_zigbee2mqtt(); // stop_zigbee2mqtt lives on the adapter, and is synchronous
 						state = true;
-					})
-					.catch((err) => {
+					}
+					catch(err){
 						console.error("caught error handling forget_radio command: ", err);
-					})
-					.finally(() => {
-						return new APIResponse({
-							status: 200,
-							contentType: 'application/json',
-							content: JSON.stringify({
-								'state': state,
-							}),
-						});
-					})
-					
+					}
+
+					return new APIResponse({
+						status: 200,
+						contentType: 'application/json',
+						content: JSON.stringify({
+							'state': state,
+						}),
+					});
+
 				}
 
 
@@ -311,7 +310,7 @@ class Zigbee2MQTTHandler extends APIHandler {
 							//const usb_devices_after = require('child_process').execSync('ls -l /dev/serial/by-id').toString();
 							const usb_devices_after = require('child_process').execSync('ls -1 /dev/serial/by-id').toString();
 
-							if (this.DEBUG) {
+							if (this.config.debug) {
 								console.log("get_usb_stick_list: raw list: ", usb_devices_after);
 							}
 
@@ -321,7 +320,7 @@ class Zigbee2MQTTHandler extends APIHandler {
 								for (const i in usb_devices_after_lines) {
 									let line = usb_devices_after_lines[i].replace(/[\r\n]/g, '');
 									line = line.trim();
-									if (this.DEBUG) {
+									if (this.config.debug) {
 										console.log("get_usb_stick_list:  line: ", line);
 									}
 									if (line.length > 5 && line.indexOf(' ') == -1){
@@ -359,7 +358,7 @@ class Zigbee2MQTTHandler extends APIHandler {
 					try {
 
 						if(typeof request.body.radio_name == 'string' && request.body.radio_name.length > 3){
-							if (this.DEBUG) {
+							if (this.config.debug) {
 								console.log("set_radio_name:  saving radio_name: ", request.body.radio_name);
 							}
 							this.adapter.persistent_data['radio_serial_port'] = request.body.radio_name;
@@ -413,9 +412,27 @@ class Zigbee2MQTTHandler extends APIHandler {
                     
                     if(typeof request.body.pan_id != 'undefined' && typeof request.body.network_key != 'undefined'){
                         
-                        if(this.adapter.security.pan_id != request.body.pan_id){
+                        // Parse and check the network key: it should be 16 numbers from 0 to 255
+                        let new_network_key = null;
+                        try{
+                            new_network_key = JSON.parse("[" + String(request.body.network_key).replace(/[\[\]]/g, '') + "]");
+                        }
+                        catch(err){
+                            console.error("save security: could not parse network key: ", err);
+                        }
+                        if(!Array.isArray(new_network_key) || new_network_key.length != 16 || !new_network_key.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)){
+        					return new APIResponse({
+        						status: 200,
+        						contentType: 'application/json',
+        						content: JSON.stringify({
+        							'status': 'Error: the network key should be 16 numbers from 0 to 255, separated by commas.'
+        						}),
+        					});
+                        }
+
+                        if(this.adapter.security.pan_id != request.body.pan_id || JSON.stringify(this.adapter.security.network_key) != JSON.stringify(new_network_key)){
                             this.adapter.security.pan_id = request.body.pan_id;
-                            this.adapter.security.network_key = JSON.parse("[" + request.body.network_key + "]");
+                            this.adapter.security.network_key = new_network_key;
                             //console.log("this.adapter.security.network_key array: " + this.adapter.security.network_key);
                             
                             fs.writeFile( this.adapter.zigbee2mqtt_configuration_security_file_path, JSON.stringify( this.adapter.security ), "utf8" , (err, result) => {
@@ -460,7 +477,7 @@ class Zigbee2MQTTHandler extends APIHandler {
         						status: 200,
         						contentType: 'application/json',
         						content: JSON.stringify({
-        							'status': 'PAN_ID was the same as the one already set, so no changes were made.'
+        							'status': 'The PAN ID and network key were the same as the ones already set, so no changes were made.'
         						}),
         					});
                         }
@@ -652,14 +669,15 @@ class Zigbee2MQTTHandler extends APIHandler {
 					//console.log("delete message: " + delete_message);
 					this.adapter.publishMessage(delete_topic, delete_message);
                     */
-                    this.adapter.removeDevice('z2m-' + request.body.zigbee_id)
+                    // Return the promise, so that the API answers with the outcome of the removal
+                    return Promise.resolve(this.adapter.removeDevice('z2m-' + request.body.zigbee_id))
                     .then(
-                        function(value) { 
+                        function(value) {
         					return new APIResponse({
         						status: 200,
         						contentType: 'application/json',
         						content: JSON.stringify({
-        							'status': 'ok','messsage':'Succesfully attempted a force-remove of the device'
+        							'status': 'ok','message':'Successfully attempted a force-remove of the device'
         						}),
         					});
                         },
@@ -668,7 +686,7 @@ class Zigbee2MQTTHandler extends APIHandler {
         						status: 200,
         						contentType: 'application/json',
         						content: JSON.stringify({
-        							'status': 'error','messsage':'Failed to force-remove the device'
+        							'status': 'error','message':'Failed to force-remove the device'
         						}),
         					});
                         }

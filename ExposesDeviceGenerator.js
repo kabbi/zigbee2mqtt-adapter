@@ -111,8 +111,8 @@ class ExposesDeviceGenerator {
 					if( typeof exposes_info[k]["access"] != "undefined" ){
 						if(typeof exposes_info[k]['name'] != "undefined"){
 							if( exposes_info[k]['name'] != "x" && exposes_info[k]['name'] != "y"){ // Skip the color fragments
-								if( !(exposes_info[k]['name'] in property_names_list) ){
-									property_names_list.push(exposes_info[k]['name'].toLowerCase()); // TODO: check if toLowerCase is a good idea. So far Z2M exposes names are all lowercaser already.
+								if( !property_names_list.includes(exposes_info[k]['name'].toLowerCase()) ){
+									property_names_list.push(exposes_info[k]['name'].toLowerCase()); // TODO: check if toLowerCase is a good idea. So far Z2M exposes names are all lowercase already.
 								}
 							}
 						}
@@ -124,7 +124,7 @@ class ExposesDeviceGenerator {
 		}
 		catch (err){
 			if(this.config.debug){
-				console.error("caught eror in device pre-parsing: ", err);
+				console.error("caught error in device pre-parsing: ", err);
 			}
 		}
 		
@@ -168,10 +168,14 @@ class ExposesDeviceGenerator {
 				}
 			}
             else{
-                console.log("Error, parse_device: device features are undefined?");
+                if(this.config.debug){
+                    console.log("debug: parse_device: device features are undefined");
+                }
             }
 			if(typeof exposes_info['type'] != "undefined"){
-				console.log("type also spotted. Type = " + exposes_info['type']);
+				if(this.config.debug){
+					console.log("debug: type also spotted. Type = " + exposes_info['type']);
+				}
 				if(exposes_info['type'] == "composite"){
 					if(this.config.debug){
                         console.log("debug: it's a composite");
@@ -331,7 +335,7 @@ class ExposesDeviceGenerator {
             
             if(this.adapter.reverse_list_contact.includes(device.model_id) && expose.property == 'contact'){
                 if(this.config.debug){
-                    console.log("debug: spotted a boolean propery that should be reversed");
+                    console.log("debug: spotted a boolean property that should be reversed");
                 }
                 expose['reversed'] = true;
             }
@@ -447,7 +451,7 @@ class ExposesDeviceGenerator {
         				// Generic type enum
         				case 'enum':					
             				if (expose.access === this.ACCESS_MASK_ACTION) {
-            					device.actions[expose.property] = this.enumPropertyToStringAction(expose);
+            					device.actions[wt_id] = this.enumPropertyToStringAction(expose);
             				} else {
                                 if(device.model_id == 'STARKVIND Air purifier'){
                                     device.properties[wt_id] = this.STARKVINDenumPropertyToStringProperty(expose);
@@ -468,7 +472,7 @@ class ExposesDeviceGenerator {
                                                         thermostat_heat_found = true;
                                                     }
                                                     else if(expose.values[v].toLowerCase() == 'cool' || expose.values[v].toLowerCase() == 'cooling'){
-                                                        thermostat_heat_found = true;
+                                                        thermostat_cool_found = true;
                                                     }
                                                     else if(expose.values[v].toLowerCase() == 'off' || expose.values[v].toLowerCase() == 'idle'){
                                                         thermostat_off_found = true;
@@ -509,7 +513,7 @@ class ExposesDeviceGenerator {
             				}
             				break;
                             
-                        // Composite is complicated. Could be a color for exmaple, but also something else..
+                        // Composite is complicated. Could be a color for example, but also something else..
         				case 'composite':
         					if( expose["name"].indexOf("color") !== -1){
                 				if (expose.access === this.ACCESS_MASK_ACTION) {
@@ -559,7 +563,7 @@ class ExposesDeviceGenerator {
                     }
                 
                     if(typeof device.properties[wt_id] != 'undefined'){
-                        if(typeof device.properties[wt_id]['title'] == 'string' && device.properties[wt_id]['title'].endswith(" temp")){
+                        if(typeof device.properties[wt_id]['title'] == 'string' && device.properties[wt_id]['title'].endsWith(" temp")){
                             device.properties[wt_id]['title'] += "erature";
                         }
                     }
@@ -613,7 +617,8 @@ class ExposesDeviceGenerator {
                 
 
 
-                if(typeof device.properties[wt_id] != 'undefined' && typeof expose.name == 'string'){
+                // Properties that are shown as a 0-100 percentage (brightness) keep their 0-100 range instead of the raw Z2M range
+                if(typeof device.properties[wt_id] != 'undefined' && typeof expose.name == 'string' && device.properties[wt_id].origin != "exposes-scaled-percentage"){
                     if(typeof expose['value_max'] == "number"){
                         device.properties[wt_id]['maximum'] = expose['value_max'];
                     }
@@ -626,6 +631,11 @@ class ExposesDeviceGenerator {
                     if(typeof expose['unit'] == "string" && typeof device.properties[wt_id]['unit'] == 'undefined'){
                         device.properties[wt_id]['unit'] = expose['unit'];
                     }
+                }
+                
+                // A fractional step (e.g. 0.1 for °C or humidity) needs a 'number' property, not an 'integer' one
+                if(typeof device.properties[wt_id] != 'undefined' && device.properties[wt_id]['type'] == 'integer' && typeof device.properties[wt_id]['multipleOf'] == 'number' && !Number.isInteger(device.properties[wt_id]['multipleOf'])){
+                    device.properties[wt_id]['type'] = 'number';
                 }
                 
                 
@@ -973,8 +983,8 @@ class ExposesDeviceGenerator {
                                                             'property':'pushed',
                                                             'description': 'momentary push button (generated from actions data)',
                                                             'type': 'binary',
-                                                            'value_off': 'on', 
-                                                            'value_on': 'off'
+                                                            'value_off': 'off', 
+                                                            'value_on': 'on'
                                                             };
                                 
                                 // This should always be false:
@@ -998,7 +1008,7 @@ class ExposesDeviceGenerator {
                         
                             if(property_names_list.indexOf('brightness') == -1){
                                 //console.log("adding brightness property generated from actions"); // doesn't Z2M already handle this automatically?
-                                add_brightness == true;
+                                add_brightness = true;
                         
                                 if(this.config.debug){
                                     console.log("exposesDeviceGenerator spotted a brightness_stop in an action property enum list, and no pre-existing brightness property");
@@ -1332,7 +1342,7 @@ class ExposesDeviceGenerator {
     		if(numeric.name == 'brightness'){
     			property.unit = "%";
     			property.origin = "exposes-scaled-percentage";
-    			property.maximum = 0;
+    			property.minimum = 0;
     			property.maximum = 100;
                 if(typeof numeric.value_max != 'undefined'){
                     property.origin_maximum = numeric.value_max;
@@ -1430,7 +1440,7 @@ class ExposesDeviceGenerator {
 		return property;
 	}
     
-    // The way this device is implemented in Zigbee2MQTT differes from how the buttons on the device itself are numbered. This fixes that.
+    // The way this device is implemented in Zigbee2MQTT differs from how the buttons on the device itself are numbered. This fixes that.
 	STARKVINDenumPropertyToStringProperty(enumeration) {
 		const property = new Object();
 		property.type = 'string';
@@ -1555,6 +1565,7 @@ class ExposesDeviceGenerator {
 		action.title = this.applySentenceCase(numeric.property);
 		action.description = numeric.description;
 		action.input = this.numericPropertyToFloatProperty(numeric);
+        action.property = numeric.property;
 		return action;
 	}
 	
@@ -1576,9 +1587,6 @@ class ExposesDeviceGenerator {
 	*/
 	accessToReadOnly(accessFlag) {
 		if (accessFlag & this.ACCESS_BIT_SET) { // actions are not read-only.
-			return false;
-		}
-		if (accessFlag & accessFlag == 7) { // type 7 properties are not read-only. 
 			return false;
 		}
 		return true; // So far I've only seen type 1 as read-only.

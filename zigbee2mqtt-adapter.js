@@ -100,7 +100,7 @@ class ZigbeeMqttAdapter extends Adapter {
 		}
 		addonManager.addAdapter(this);
         
-        this.addon_start_time = Math.floor(+new Date() / 1000);
+        this.addon_start_time = Date.now(); // milliseconds, the same unit really_run_zigbee2mqtt() and check_z2m_is_running() use
 		this.last_really_run_time_delay = 30000;
         
 		this.exposesDeviceGenerator = new ExposesDeviceGenerator(this, this.config);
@@ -256,6 +256,8 @@ class ZigbeeMqttAdapter extends Adapter {
 
 
         this.mqtt_connection_attempted = false;
+        this.mqtt_connected = false;
+        this.pinging_things = false; // true while ping_things() is running
         
         const homedir = require('os').homedir();
         //console.log("homedir = " + homedir);
@@ -281,7 +283,7 @@ class ZigbeeMqttAdapter extends Adapter {
 		}
         
 		// log files location
-		this.zigbee2mqtt_log_path = path.join(homedir, '.webthings', 'data', 'zigbee2mqtt-adapter','zigbee2mqtt-adapter','log');
+		this.zigbee2mqtt_log_path = path.join(homedir, '.webthings', 'data', 'zigbee2mqtt-adapter','log'); // the same folder that is passed to Z2M as its log directory
 		if (this.DEBUG) {
 			console.log("this.zigbee2mqtt_log_path = ", this.zigbee2mqtt_log_path);
 		}
@@ -296,12 +298,18 @@ class ZigbeeMqttAdapter extends Adapter {
         		if (this.DEBUG) {
         			console.log("Deleting any old logs");
         		}
+                // Errors are logged, not thrown: a throw inside these callbacks would crash the addon.
                 fs.readdir(this.zigbee2mqtt_log_path, (err, files) => {
-                  if (err) throw err;
+                  if (err){
+                    console.error("Could not read the Z2M log folder: ", err);
+                    return;
+                  }
 
                   for (const file of files) {
                     fs.unlink(path.join(this.zigbee2mqtt_log_path, file), err => {
-                      if (err) throw err;
+                      if (err && this.DEBUG){
+                        console.log("Could not delete old Z2M log file: ", file, err);
+                      }
                     });
                   }
                 });
@@ -324,7 +332,7 @@ class ZigbeeMqttAdapter extends Adapter {
         // download latest Z2M tar file release to this file
         this.zigbee2mqtt_data_z2m_release_tar_path = path.join(this.zigbee2mqtt_data_dir_path, 'latest_z2m.tar.gz');
         
-        // Directory that should exist is Z2M was installed succesfully
+        // Directory that should exist is Z2M was installed successfully
         this.zigbee2mqtt_data_z2m_test_path = path.join(this.zigbee2mqtt_dir_path, 'node_modules','zigbee-herdsman'); 
         
 		
@@ -370,50 +378,40 @@ class ZigbeeMqttAdapter extends Adapter {
         //  LOAD PERSISTENT
         //
         
+        // Read synchronously: the code right below (serial port, barometer) needs this data straight away.
         try {
-			fs.access(this.persistent_data_file_path, (err) => {
-				if (err && err.code === 'ENOENT') {
-					if (this.DEBUG) {
-						console.log('persistent data file did not exist yet. Creating it now.');
-					}
-
-                    this.save_persistent_data();
-            
-				}
-                else {
-					if (this.DEBUG) {
-						console.log('zigbee2mqtt persistent data file existed:');
-					}
-                    
-                    fs.readFile(this.persistent_data_file_path, 'utf8', (error, data) => {
-                        if (error){
-                            if (this.DEBUG) {
-								console.log("Error reading persistent data file: ", error);
-							}
-                        }
-                        //console.log("READING PERSISTENT DATA NOW from data: ", data);
-                        try {
-                            const parsed = JSON.parse(data);
-                            this.persistent_data = parsed;
-                        }
-                        catch (err) {
-                			if (this.DEBUG) {
-								console.error("Error while parsing loaded persistent data: ", err, data);
-							}
-                		}
-                        //console.log(this.persistent_data);
-                    }); 
-                    
-                    
+            if (fs.existsSync(this.persistent_data_file_path)) {
+                if (this.DEBUG) {
+                    console.log('zigbee2mqtt persistent data file existed');
                 }
-                
-            });
-		} 
-        catch (err) {
-            if (this.DEBUG) {
-                console.error("Error while reading persistent data file: ",err);
+                const data = fs.readFileSync(this.persistent_data_file_path, 'utf8');
+                try {
+                    const parsed = JSON.parse(data);
+                    if (parsed && typeof parsed == 'object') {
+                        // keep the default keys if the file lacks them
+                        this.persistent_data = Object.assign(this.persistent_data, parsed);
+                        if (typeof this.persistent_data.devices_overview != 'object' || this.persistent_data.devices_overview == null) {
+                            this.persistent_data.devices_overview = {};
+                        }
+                        if (typeof this.persistent_data.virtual_brightness_alternatives != 'object' || this.persistent_data.virtual_brightness_alternatives == null) {
+                            this.persistent_data.virtual_brightness_alternatives = {};
+                        }
+                    }
+                }
+                catch (err) {
+                    console.error("Error while parsing loaded persistent data: ", err);
+                }
             }
-		}
+            else {
+                if (this.DEBUG) {
+                    console.log('persistent data file did not exist yet. Creating it now.');
+                }
+                this.save_persistent_data();
+            }
+        }
+        catch (err) {
+            console.error("Error while reading persistent data file: ", err);
+        }
 
         if (typeof this.persistent_data['radio_serial_port'] == 'undefined') {
             this.persistent_data['radio_serial_port'] = null;
@@ -432,7 +430,7 @@ class ZigbeeMqttAdapter extends Adapter {
         // RESTORE BAROMETER
         // 
         
-        if( typeof this.persistent_data['barometer_measurements'] != 'undefined'){
+        if( Array.isArray(this.persistent_data['barometer_measurements']) ){
             if (this.DEBUG) {
 				console.log("barometer values were present in persistent data: ", this.persistent_data['barometer_measurements']);
             }
@@ -449,7 +447,7 @@ class ZigbeeMqttAdapter extends Adapter {
                 barometer.addPressure(dateObject, this.persistent_data['barometer_measurements'][q].value);
             }
             
-            this.persistent_data['barometer_measurements'].forEach(function(measurement) {
+            this.persistent_data['barometer_measurements'].forEach((measurement) => {
                 if (this.DEBUG) {
                     console.log("measurement for-each: ", measurement);
                 }
@@ -530,7 +528,14 @@ class ZigbeeMqttAdapter extends Adapter {
                             }
                         }
                         else{
-                            this.security = JSON.parse(data);
+                            try{
+                                this.security = JSON.parse(data);
+                            }
+                            catch(err){
+                                // A corrupt security file must not crash the addon. Z2M then starts with the security values it already has in its database.
+                                console.error("Error parsing security file, ignoring it: ", err);
+                                this.security = {pan_id: "", network_key: ""};
+                            }
                                 
                             if (this.DEBUG) {
                                 console.log("Security settings have been loaded from file: ", this.security);
@@ -698,7 +703,13 @@ class ZigbeeMqttAdapter extends Adapter {
 												}
 											}
 											else {
-												const z2m_package_json = JSON.parse(data);
+												let z2m_package_json = {};
+												try{
+													z2m_package_json = JSON.parse(data);
+												}
+												catch(err){
+													console.error("Error parsing Zigbee2MQTT's package.json: ", err);
+												}
 												if (this.DEBUG) {
 													console.log(`local zigbee2MQTT version = ${z2m_package_json.version}`);
 												}
@@ -714,7 +725,7 @@ class ZigbeeMqttAdapter extends Adapter {
 														console.log('a new official release of zigbee2mqtt is available. Will attempt to upgrade.');
 													}
 
-													this.sendPairingPrompt("Updating Zigbee2MQTT to ", github_json.tag_name);
+													this.sendPairingPrompt("Updating Zigbee2MQTT to " + github_json.tag_name);
 
 													this.delete_z2m();
 													this.download_z2m(); // this also then installs and starts zigbee2mqtt
@@ -775,7 +786,8 @@ class ZigbeeMqttAdapter extends Adapter {
         try{
 			if(fs.existsSync('/dev/serial/by-id')){
 	            if (typeof this.persistent_data['radio_serial_port'] == 'string' && this.persistent_data['radio_serial_port'].length > 3) {
-					let grep_command = 'ls -l /dev/serial/by-id | grep ' + this.persistent_data['radio_serial_port'];
+					// List everything and filter in JS below (no shell grep, so the stored name can't break the command, and no exception when nothing matches)
+					let grep_command = 'ls -l /dev/serial/by-id';
 					//console.log("look_for_usb_stick: grep_command: ", grep_command);
 					//let grep_command = 'ls -1 /dev/serial/by-id';
 	                let result = require('child_process').execSync(grep_command).toString();
@@ -906,6 +918,16 @@ class ZigbeeMqttAdapter extends Adapter {
     // This does a brute-force attempt to fix the Zigbee USB stick not responding by turning it off and on again.
     // This can be done at most once every 10 minutes
     fix_usb(){
+        // This is called from the Z2M stdout handler, where an uncaught exception would crash the whole addon.
+        try{
+            this.fix_usb_inner();
+        }
+        catch(err){
+            console.error("caught error in fix_usb: ", err);
+        }
+    }
+
+    fix_usb_inner(){
         const now_stamp = Date.now();
         if (this.usb_port_issue && this.fix_usb_stick_attempted_timestamp < (now_stamp - 600000) && typeof this.persistent_data['radio_serial_port'] == 'string' && this.persistent_data['radio_serial_port'].length > 3){
     
@@ -916,9 +938,18 @@ class ZigbeeMqttAdapter extends Adapter {
 
             let serial_port_id = null;
 
-            let result = require('child_process').execSync('ls -1 /dev/serial/by-id | grep ' + this.persistent_data['radio_serial_port']).toString();
+            // 'ls -l' is needed (not 'ls -1') so that the symlink target, e.g. '-> ../../ttyACM0', is part of the output.
+            let result = '';
+            try{
+                result = require('child_process').execSync('ls -l /dev/serial/by-id').toString();
+            }
+            catch(err){
+                if (this.DEBUG) {
+                    console.log("fix_usb: could not list /dev/serial/by-id: ", err);
+                }
+            }
             if (this.DEBUG) {
-                console.log("fix_usb: output from ls -1 /dev/serial/by-id was: ", result);
+                console.log("fix_usb: output from ls -l /dev/serial/by-id was: ", result);
             }
             result = result.split(/\r?\n/);
             for (const i in result) {
@@ -949,13 +980,13 @@ class ZigbeeMqttAdapter extends Adapter {
                             console.log("fix_usb: exec find results: ", error, stdout, stderr);
                         }
 
-                        const lines = stdout.split(/\r?\n/);
+                        const lines = String(stdout).split(/\r?\n/);
                         if (this.DEBUG) {
                             console.log("fix_usb: lines.length: ", lines.length);
                         }
 
                         if (lines.length) {
-                            if (lines[0].length > 20 && lines[1].length == 0) {
+                            if (lines[0].length > 20 && (lines.length < 2 || lines[1].length == 0)) {
                                 const parts = lines[0].split(/\//);
                                 if (this.DEBUG) {
                                     console.log("fix_usb: parts: ", parts);
@@ -967,7 +998,7 @@ class ZigbeeMqttAdapter extends Adapter {
                                     const usb_id = parts[7];
 
                                     // echo 1-1.3 | sudo tee /sys/bus/usb/drivers/usb/unbind
-                                    if (usb_id.indexOf('-' != -1)){
+                                    if (usb_id.indexOf('-') != -1){
                                         exec("echo " + usb_id + " | sudo tee /sys/bus/usb/drivers/usb/unbind", (error, stdout, stderr) => {
                                             if (this.DEBUG) {
                                                 console.warn("fix_usb: Turned USB stick off");
@@ -1110,8 +1141,7 @@ class ZigbeeMqttAdapter extends Adapter {
 
                 
                 
-                base_config += "permit_join: false\n" +
-                        "devices: devices.yaml\n" +
+                base_config += "devices: devices.yaml\n" +
                         "groups: groups.yaml\n" +
 						"mqtt:\n" +
 						"  base_topic: zigbee2mqtt\n" +
@@ -1175,10 +1205,6 @@ class ZigbeeMqttAdapter extends Adapter {
                         "  cache_state: true\n" +
                         "  cache_state_persistent: true\n" +
                         "  cache_state_send_on_startup: true\n" +
-                        "  homeassistant_legacy_entity_attributes: false\n" +
-                        "  homeassistant_legacy_triggers: false\n" +
-                        "  legacy_api: false\n" +
-                        "  legacy_availability_payload: false\n" +
                         "  last_seen: 'epoch'\n";
 
 
@@ -1204,7 +1230,6 @@ class ZigbeeMqttAdapter extends Adapter {
 				base_config += "device_options:\n" +
                         "  debounce: .1\n" +
                         //"  debounce_ignore: action\n" +
-					    "  legacy: false\n" +
                         "  measurement_poll_interval: " + this.config.measurement_poll_interval + "\n" +
                         "  filtered_attributes: ['Action group', 'Action rate', 'xy']\n";
 
@@ -1234,7 +1259,7 @@ class ZigbeeMqttAdapter extends Adapter {
 						}
 					} else {
 						if (this.DEBUG) {
-							console.log('basic configuration.yaml file was succesfully created at: ' + this.zigbee2mqtt_configuration_file_path);
+							console.log('basic configuration.yaml file was successfully created at: ' + this.zigbee2mqtt_configuration_file_path);
 						}
 					}
 				});
@@ -1261,7 +1286,7 @@ class ZigbeeMqttAdapter extends Adapter {
 		}
 		catch (error) {
 			if (this.DEBUG) {
-				console.error(`caught error stopping zigbee2mqtt: ${err.message}`);
+				console.error(`caught error stopping zigbee2mqtt: ${error.message}`);
 			}
     		if (this.config.local_zigbee2mqtt == true) {
     			// Make sure previous instances of Zigbee2mqtt are gone
@@ -1345,12 +1370,31 @@ class ZigbeeMqttAdapter extends Adapter {
 			console.log("Zigbee2MQTT: in connect_to_mqtt");
 		}
 		
+		// Reuse an existing, connected client. Creating a second client would make every incoming message get handled twice.
+		if(this.client != null){
+			if(this.client.connected){
+				if(this.DEBUG){
+					console.log("Zigbee2MQTT: connect_to_mqtt: already connected to MQTT, reusing the client");
+				}
+				if(this.z2m_started == false){
+					this.really_run_zigbee2mqtt();
+				}
+				return;
+			}
+			try{
+				this.client.end(true); // stop the old (disconnected) client before making a new one
+			}
+			catch(err){
+				console.error("connect_to_mqtt: caught error ending old MQTT client: ", err);
+			}
+		}
+
 		// Start MQTT connection
 		this.client = mqtt.connect(this.config.mqtt);
         this.client.on('connect', () => {
             this.mqtt_connected = true;
 			if(this.DEBUG){
-				console.log("Zigbee2MQTT: succesfully connected to MQTT");
+				console.log("Zigbee2MQTT: successfully connected to MQTT");
 			}
             
     		this.client.subscribe(`${this.config.prefix}/bridge/devices`);
@@ -1379,7 +1423,15 @@ class ZigbeeMqttAdapter extends Adapter {
             }
         })
 		this.client.on('error', (error) => console.error('mqtt error:', error));
-        this.client.onConnectionLost = this.on_mqtt_connection_lost;
+        // mqtt.js reports a lost connection with 'close' and 'offline' events (onConnectionLost is the Paho API and is never called)
+        const this_client = this.client;
+        const connection_lost_handler = () => {
+            if(this.client === this_client){ // ignore events from an old client that has been replaced
+                this.on_mqtt_connection_lost();
+            }
+        };
+        this.client.on('close', connection_lost_handler);
+        this.client.on('offline', connection_lost_handler);
 		this.client.on('message', this.handleIncomingMessage.bind(this));
 
         this.mqtt_connection_attempted = true;
@@ -1447,8 +1499,9 @@ class ZigbeeMqttAdapter extends Adapter {
         }
         else{
             this.last_really_run_time = current_time;
-			if(this.last_really_run_time_delay < this.last_really_run_time_delay * 10){
-				this.last_really_run_time_delay += this.last_really_run_time_delay;
+			// Back off between restarts, but never wait more than 5 minutes
+			if(this.last_really_run_time_delay < 300000){
+				this.last_really_run_time_delay = Math.min(this.last_really_run_time_delay * 2, 300000);
 			}
         }
         
@@ -1458,24 +1511,11 @@ class ZigbeeMqttAdapter extends Adapter {
 		process.env.ZIGBEE2MQTT_CONFIG_MQTT_BASE_TOPIC = this.config.prefix;
 		process.env.ZIGBEE2MQTT_CONFIG_MQTT_SERVER = this.config.mqtt;
 		//process.env.ZIGBEE2MQTT_CONFIG_SERIAL_PORT = this.config.serial_port;
-		process.env.ZIGBEE2MQTT_CONFIG_ADVANCED_LEGACY_API = false;
         process.env.ZIGBEE2MQTT_CONFIG_MQTT_BASE_TOPIC = this.config.prefix;
 
 		process.env.ZIGBEE2MQTT_CONFIG_ADVANCED_LOG_FILE = 'Zigbee2MQTT-adapter-%TIMESTAMP%.txt';
 
-		if (typeof this.config.ikea_test_server != "undefined") {
-			if (this.DEBUG) {
-				console.log("Using IKEA test server for firmware updates? " + this.config.ikea_test_server);
-			}
-            if(this.config.ikea_test_server){
-                process.env.ZIGBEE2MQTT_CONFIG_ADVANCED_IKEA_OTA_USE_TEST_URL = this.config.ikea_test_server;
-            }
-			
-		} else {
-			if (this.DEBUG) {
-				console.log("Ikea test server preference was undefined");
-			}
-		}
+		// Note: the IKEA OTA test server option was removed in Zigbee2MQTT 2.x, so it is no longer passed on.
 		//process.env.ZIGBEE2MQTT_CONFIG_DEVICE_OPTIONS_SIMULATED_BRIGHTNESS = true; // doesn't seem to work. Moved it into configuration.yaml instead
 
 		process.env.ZIGBEE2MQTT_CONFIG_MAP_OPTIONS_GRAPHVIZ_COLORS_FILL_COORDINATOR = '#333333';
@@ -1523,14 +1563,18 @@ class ZigbeeMqttAdapter extends Adapter {
                 console.log("\nStarting Zigbee2MQTT with this command:\nnode " + this.zigbee2mqtt_file_path + "\n");
             }
             
-            this.zigbee2mqtt_subprocess = spawn('node', [this.zigbee2mqtt_file_path]);
-            
-            if(this.node24_shortcut_available){
-				this.zigbee2mqtt_subprocess = spawn(this.node24_shortcut_path, [this.zigbee2mqtt_file_path]);
-			}
-			else{
-				this.zigbee2mqtt_subprocess = spawn('node', [this.zigbee2mqtt_file_path]);
-			}
+            // Pick the Node binary. Only one Zigbee2MQTT process may be spawned, otherwise two instances fight over the serial port.
+            let node_binary = 'node';
+            if(String(this.config.prefered_node_version) == '20' && this.node20_shortcut_available){
+                node_binary = this.node20_shortcut_path;
+            }
+            else if(this.node24_shortcut_available){
+                node_binary = this.node24_shortcut_path;
+            }
+            if(this.DEBUG){
+                console.log("really_run_zigbee2mqtt: using node binary: ", node_binary);
+            }
+            this.zigbee2mqtt_subprocess = spawn(node_binary, [this.zigbee2mqtt_file_path]);
             
             this.zigbee2mqtt_subprocess.on('error', err => {
                 if (this.DEBUG) {
@@ -1554,9 +1598,9 @@ class ZigbeeMqttAdapter extends Adapter {
                     if (this.DEBUG) {
 						console.log('ERROR: COULD NOT CONNECT TO THE USB STICK. PLEASE RESTART THE CONTROLLER. MAKE SURE OTHER ZIGBEE ADDONS ARE DISABLED.');
 					}
-                    const now_stamp = Math.floor(+new Date() / 1000);
-                
-                    if(now_stamp - this.addon_start_time > 30){
+                    const now_stamp = Date.now();
+
+                    if(now_stamp - this.addon_start_time > 30000){
                         this.sendPairingPrompt("Zigbee stick did not respond, please restart the controller");
                         this.usb_port_issue = true;
                         if(this.DEBUG){
@@ -1879,7 +1923,6 @@ class ZigbeeMqttAdapter extends Adapter {
 			}
 			return false;
 		}
-		return false;
 	}
 
 
@@ -1970,7 +2013,7 @@ class ZigbeeMqttAdapter extends Adapter {
                     	console.log("parsed health_data.data: ", health_data.data);
                     	console.log("parsed health_data.data.healthy: ", health_data.data.healthy);
                     }
-                    if(health_data.data.health == true){
+                    if(health_data.data.healthy == true){
                         this.sendPairingPrompt("Zigbee network is healthy");
                     }
                     else{
@@ -2032,7 +2075,9 @@ class ZigbeeMqttAdapter extends Adapter {
                             
                             //console.log("device.hasProperty('state'): ", device.hasProperty('state'));
                             
-                            if( device.hasProperty('contact') || device.hasProperty('water_leak') || device.hasProperty('action') || device.hasProperty('vibration') || device.hasProperty('smoke')){
+                            // Properties are stored as "z2m-<ieee>-<name>", so the lookups need that prefix.
+                            const wt_id_base = device_id + '-';
+                            if( device.hasProperty(wt_id_base + 'contact') || device.hasProperty(wt_id_base + 'water_leak') || device.hasProperty(wt_id_base + 'action') || device.hasProperty(wt_id_base + 'vibration') || device.hasProperty(wt_id_base + 'smoke')){
                                 if (this.DEBUG) {
                                     console.log("device has contact, leak, action, vibration or similar property, so will likely not send data very often. Offline message should be ignored.");
                                 }
@@ -2043,7 +2088,7 @@ class ZigbeeMqttAdapter extends Adapter {
                                 if (this.DEBUG) {
                                     console.log("offline, and device doesn't have smoke/water_leak/etc");
                                 }
-                                const property = device.findProperty('state');
+                                const property = device.findProperty(wt_id_base + 'state');
                                 if (property) {
                                     if (this.DEBUG) {
                                         console.log("offline, and found state property");
@@ -2080,7 +2125,7 @@ class ZigbeeMqttAdapter extends Adapter {
         							if (this.DEBUG) {
                                         console.log("availability: manual_toggle_response: setting device connected to false: ", device_id);
                                     }
-                                    if(this.persistent_data.devices_overview[device_id].type == 'Router'){
+                                    if(typeof this.persistent_data.devices_overview[device_id] != 'undefined' && this.persistent_data.devices_overview[device_id].type == 'Router'){
                                         //console.log('offline, and router, so toggling to offline.');
                                         device.connectedNotify(false);
                                         device.connected = false;
@@ -2100,7 +2145,7 @@ class ZigbeeMqttAdapter extends Adapter {
 
     			}
                 return;
-    		} // end of availablity message parsing
+    		} // end of availability message parsing
         
 
 
@@ -2148,7 +2193,7 @@ class ZigbeeMqttAdapter extends Adapter {
                                         //this.sendPairingPrompt("Detected a Zigbee device");
                                         
                                         
-                                        if(typeof device.interview_completed != "undefined" && typeof device.interviewing != "undefined" && device.supported != 'undefined'){
+                                        if(typeof device.interview_completed != "undefined" && typeof device.interviewing != "undefined" && typeof device.supported != 'undefined'){
                                             if (this.DEBUG) {
                                                 console.log("- device.type was not undefined or coordinator, it was: " + device.type);
                                                 
@@ -2169,7 +2214,7 @@ class ZigbeeMqttAdapter extends Adapter {
                                                 
                                                 if (this.DEBUG) {
                                                     console.log("? ? ?");
-                                                    console.log("Warning, device is still in the proces of being interviewed OR is not supported:");
+                                                    console.log("Warning, device is still in the process of being interviewed OR is not supported:");
                                                     console.log(device.manufacturer, device.model_id, device.ieee_address);
                                                     console.log(device);
                                                     console.log("? ? ?");
@@ -2345,10 +2390,19 @@ class ZigbeeMqttAdapter extends Adapter {
                         if (this.DEBUG2) {
                             console.log("creating event from action");
                         }
+                        // The event description (e.g. from devices.js) says which message field holds the event data
+                        const event_description = device.events.get(msg.action);
+                        let event_data = undefined;
+                        if(typeof event_description.mqttField == 'string'){
+                            event_data = msg[event_description.mqttField];
+                        }
+                        else if(typeof event_description.mqttExpr == 'function'){
+                            event_data = event_description.mqttExpr(msg);
+                        }
                         const event = new Event(
     						device,
     						msg.action,
-    						msg[device.events.get(msg.action)],
+    						event_data,
     					);
     					device.eventNotify(event);
     				}
@@ -2396,7 +2450,7 @@ class ZigbeeMqttAdapter extends Adapter {
                                 }
                                 else{
                                     // tendency (rising/falling)
-                                    if(typeof forecast.trend.tendency != 'undefined'){
+                                    if(typeof forecast.trend != 'undefined' && typeof forecast.trend.tendency != 'undefined'){
                                         msg['barometer_tendency'] = forecast.trend.tendency;
                                     }
                                     else{
@@ -2500,11 +2554,11 @@ class ZigbeeMqttAdapter extends Adapter {
                         
                         
                         if (key == 'lock') {
-                            if(msg[key].toLowerCase() == 'lock'){msg[key] == 'locked';}
-                            if(msg[key].toLowerCase() == 'unlock'){msg[key] == 'unlocked';}
+                            if(typeof msg[key] == 'string' && msg[key].toLowerCase() == 'lock'){msg[key] = 'locked';}
+                            else if(typeof msg[key] == 'string' && msg[key].toLowerCase() == 'unlock'){msg[key] = 'unlocked';}
                         }
                         
-                        // this should really be handled by a litle fuction in exposesDeviceGenerator.
+                        // this should really be handled by a little function in exposesDeviceGenerator.
                     
                     
                     
@@ -2616,7 +2670,7 @@ class ZigbeeMqttAdapter extends Adapter {
     							continue;
     						}
 
-    						// Check if the missing property has succesfully been created. If so, then its value may be immediately set
+    						// Check if the missing property has successfully been created. If so, then its value may be immediately set
     						property = device.findProperty(wt_id);
     						if (!property) {
                                 if (this.DEBUG2) {
@@ -2635,7 +2689,7 @@ class ZigbeeMqttAdapter extends Adapter {
     								if (this.DEBUG2) {
     									console.log("- translating byte to percentage");
     								}
-    								msg[key] = integer_to_percentage(msg['brightness'], property.options.origin_maximum);
+    								msg[key] = integer_to_percentage(msg[key], property.options.origin_maximum);
     							}
     						}
     					} catch (error) {
@@ -2671,7 +2725,7 @@ class ZigbeeMqttAdapter extends Adapter {
                                 }
     						}
     					} catch (error) {
-    						console.log("Zigbee2MQTT addon: caught error checking for minumum/maximum overflow: " + error);
+    						console.log("Zigbee2MQTT addon: caught error checking for minimum/maximum overflow: " + error);
     						continue;
     					}
                         
@@ -2811,7 +2865,7 @@ class ZigbeeMqttAdapter extends Adapter {
         										if (this.DEBUG2) {
                                                     console.log("no extra arrow click property spotted. Creating it now");
                                                 }
-                                                this.attempt_new_property(zigbee_id, msg[key].toLowerCase(), false, true, false); // value, read-only and percentage-type
+                                                this.attempt_new_property(device, msg[key].toLowerCase(), false, true, false); // value, read-only and percentage-type
                                                 if (this.DEBUG2) {
                                                     console.log("calling handleDeviceAdded");
                                                 }
@@ -2850,7 +2904,7 @@ class ZigbeeMqttAdapter extends Adapter {
                                     console.log("using virtual brightness alternative");
                                 }
                                 //var extra_property = null;
-                                if(msg[key] != null && msg['brightness'] != 'undefined'){
+                                if(typeof msg[key] == 'string'){
                                     if( msg[key].toLowerCase() == "brightness_move_up" || msg[key].toLowerCase() == "brightness_move_down" || msg[key].toLowerCase() == "brightness_step_up" || msg[key].toLowerCase() == "brightness_step_down"){
                                     
                                         var direction = 'down';
@@ -2890,7 +2944,7 @@ class ZigbeeMqttAdapter extends Adapter {
                                         if (this.DEBUG2) {
                                             console.log("Toggle or brightness_stop detected. Setting virtual brightness direction to none");
                                         }
-                                        this.persistent_data.virtual_brightness_alternatives[device_id]['direction'] = "none";
+                                        if(typeof this.persistent_data.virtual_brightness_alternatives[device_id] != 'undefined'){ this.persistent_data.virtual_brightness_alternatives[device_id]['direction'] = "none"; }
                                         this.save_persistent_data();
                                     }
                                 }
@@ -3128,6 +3182,9 @@ class ZigbeeMqttAdapter extends Adapter {
                                                 console.log('ERROR while calculating average: undefined blur buffer');
                                             }
                                             
+                                            // The value that ends the blur period is part of that period, so include it in the average
+                                            property.blur_buffer.push(msg[key]);
+
                                             if(property.blur_buffer.length != 0){
                                                 var total = 0;
                                                 for(var bi = 0; bi < property.blur_buffer.length; bi++) { // bi = buffer index
@@ -3198,7 +3255,7 @@ class ZigbeeMqttAdapter extends Adapter {
                                             //console.log("updating the value of an appendage in the devices overview: " + key);
                                             if(this.config.virtual_brightness_alternative && key == "brightness" && typeof this.persistent_data.virtual_brightness_alternatives[device_id] !='undefined'){
                                                 //console.log("saving virtual brightness value to devices overview");
-                                                this.persistent_data.devices_overview[device_id]['appendages'][key]['value'] = this.persistent_data.virtual_brightness_alternatives[device_id]['value']; // This is a litle silly, copying between two dictionaries, but it keeps things separeted well.
+                                                this.persistent_data.devices_overview[device_id]['appendages'][key]['value'] = this.persistent_data.virtual_brightness_alternatives[device_id]['value']; // This is a little silly, copying between two dictionaries, but it keeps things separated well.
                                             }
                                             else{
                                                 //console.log("saving normal value to devices overview");
@@ -3319,7 +3376,7 @@ class ZigbeeMqttAdapter extends Adapter {
         }
 
 		if (this.DEBUG) {
-			console.log('Publising message: ' + JSON.stringify(msg) + ' to topic: ' + topic);
+			console.log('Publishing message: ' + JSON.stringify(msg) + ' to topic: ' + topic);
 		}
         if(this.client != null){
             this.client.publish(`${this.config.prefix}/${topic}`, JSON.stringify(msg));
@@ -3401,8 +3458,8 @@ class ZigbeeMqttAdapter extends Adapter {
                     var device = new MqttDevice(this, 'z2m-' + info.ieee_address, info.model_id, deviceDefinition);
 				
                     //const zigbee_id = info.ieee_address;
-                    // TODO: check if property ends with -state instead
-    				if (deviceDefinition.properties.state) { // If the device has a state property, then initially set it to disconnected.
+                    // Exposes-generated properties are keyed as "z2m-<ieee>-state", devices.js ones as plain "state".
+    				if (deviceDefinition.properties && (deviceDefinition.properties['z2m-' + info.ieee_address + '-state'] || deviceDefinition.properties.state)) { // If the device has a state property, then initially set it to disconnected.
                         //console.log("addDevice: spotted state in properties");
     					device.connectedNotify(false);
                         device.connected = false;
@@ -3430,7 +3487,7 @@ class ZigbeeMqttAdapter extends Adapter {
                         device = this.add_blur_property(device,'Off');
                         //console.log("3333: ", device);
             		} catch (error) {
-            			console.log("Later error in adding privacy proerties: " + error);
+            			console.log("Later error in adding privacy properties: " + error);
             		}
                     //console.log("COMPLETE ZDEVICE: ", device);
                     // handleDeviceAdded
@@ -3962,7 +4019,7 @@ class ZigbeeMqttAdapter extends Adapter {
                                 console.log("Telling Z2M to remove: " + zigbee_id);
                             }
                             //this.client.publish(`${this.config.prefix}/bridge/request/device/remove`, zigbee_id);
-                            this.client.publish(`${this.config.prefix}/bridge/request/device/remove`, JSON.stringify({"id": "' + zigbee_id + '","force":true}));
+                            this.client.publish(`${this.config.prefix}/bridge/request/device/remove`, JSON.stringify({"id": zigbee_id, "force": true}));
                         }
     				
                         // Delete it from persistent data
@@ -4064,7 +4121,7 @@ class ZigbeeMqttAdapter extends Adapter {
         
         this.z2m_installed_succesfully = false;
         
-		fs.access('/home/pi/.webthings/data/zigbee2mqtt-adapter/zigbee2mqtt/package.json', (err) => {
+		fs.access(this.zigbee2mqtt_package_file_path, (err) => {
 			if (err && err.code === 'ENOENT') {
     			this.delete_z2m();
     			this.download_z2m(); // this also then installs and starts zigbee2mqtt
@@ -4074,10 +4131,11 @@ class ZigbeeMqttAdapter extends Adapter {
                 if(this.busy_rebuilding_z2m == false){
                     this.busy_rebuilding_z2m = true;
 					
-					let rebuild_command = `cd ${this.zigbee2mqtt_dir_path}; if ps aux | grep -q 'npm ci'; then npm ci; fi`;
-					
+					// busy_rebuilding_z2m (checked above) prevents two rebuilds at once. The old 'ps aux | grep' check always matched the grep itself.
+					let rebuild_command = `cd ${this.zigbee2mqtt_dir_path}; npm ci`;
+
                     if(this.pnpm_available){
-                    	rebuild_command = `cd ${this.zigbee2mqtt_data_dir_path}; if ps aux | grep -q 'npm ci'; then pnpm i --frozen-lockfile; pnpm run build; fi`; 
+                    	rebuild_command = `cd ${this.zigbee2mqtt_dir_path}; pnpm i --frozen-lockfile; pnpm run build`;
                     }
 					
                     console.log("STARTING REBUILD COMMAND: ", rebuild_command);
@@ -4186,8 +4244,8 @@ class ZigbeeMqttAdapter extends Adapter {
 
     async check_z2m_is_running() {
         try {
-            if(this.busy_installing_z2m){
-                console.log("check_z2m_is_running: z2m is not installed yet. Aborting.");
+            if(this.busy_installing_z2m || this.busy_rebuilding_z2m){
+                console.log("check_z2m_is_running: z2m is still being installed or rebuilt. Aborting.");
                 return;
             }
             
@@ -4202,7 +4260,7 @@ class ZigbeeMqttAdapter extends Adapter {
                     console.log("Z2M seems to be (re-)installing via PNPM, so skipping restarting Z2M");
                     return;
                 }
-				else if(z2m_check_response.indexOf('npm ci --production') != -1){
+				else if(z2m_check_response.indexOf('npm ci') != -1){
                     console.log("Z2M seems to be (re-)installing via NPM, so skipping restarting Z2M");
                     return;
                 }
@@ -4299,16 +4357,16 @@ class ZigbeeMqttAdapter extends Adapter {
 
 	applySentenceCase(title) {
 		//console.log("Capitalising");
+		if (typeof title != "string") {
+			return "Unknown";
+		}
 		if (title.toLowerCase() == "linkquality") {
 			return "Link quality";
 		}
-		else if (title.toLowerCase() == "data_transmission") { // Back when Candle focusesd on MySensors devices, the actual datatransmission of the devices could be turned off. That's why the property is still called this.
+		else if (title.toLowerCase() == "data_transmission") { // Back when Candle focused on MySensors devices, the actual datatransmission of the devices could be turned off. That's why the property is still called this.
 			return "Data collection";
 		}
 		title = title.replace(/_/g, ' ');
-		if (typeof title == "undefined") {
-			title = "Unknown";
-		}
 		//console.log(title);
 		return title.charAt(0).toUpperCase() + title.substr(1).toLowerCase();
 
@@ -4347,12 +4405,27 @@ class MqttDevice extends Device {
         //this.id = id;
         this.title = description.name;
         
+		this.action_inputs = {}; // full input descriptions of the actions, including toMqtt
 		for (const [name, desc] of Object.entries(description.actions || {})) {
             if (this.adapter.config.debug) {
                 // TODO: use wt_id for actions too
                 console.log('in MqttDevice init, importing action: ', name, desc);
             }
-			this.addAction(name, desc);
+			// The gateway validates action input against desc.input with a strict JSON-schema validator, which rejects
+			// our extra fields (property, unit, value_on, fromMqtt, ...). So keep the full input description for
+			// performAction(), and give the gateway a clean schema.
+			const clean_desc = Object.assign({}, desc);
+			if(desc.input && typeof desc.input == 'object'){
+				this.action_inputs[name] = desc.input;
+				const clean_input = {};
+				for(const key of ['type', 'enum', 'minimum', 'maximum', 'multipleOf', 'title', 'description']){
+					if(typeof desc.input[key] != 'undefined'){
+						clean_input[key] = desc.input[key];
+					}
+				}
+				clean_desc.input = clean_input;
+			}
+			this.addAction(name, clean_desc);
 		}
 		for (const [name, desc] of Object.entries(description.properties || {})) {
             if (this.adapter.config.debug) {
@@ -4387,9 +4460,25 @@ class MqttDevice extends Device {
         console.log("action prop_to_change = " + prop_to_change);
         */
 		action.start();
-		this.adapter.publishMessage(`${this.id}/set`, {
-			[action.property]: action.input,
-		});
+		try{
+			// The gateway's Action object has no 'property' field, so look up the Z2M property name in this device's action metadata.
+			const metadata = this.actions.get(action.name) || {};
+			let mqtt_property = metadata.property;
+			if(typeof mqtt_property != 'string' || mqtt_property.length == 0){
+				mqtt_property = action.name.startsWith(this.id + '-') ? action.name.substring(this.id.length + 1) : action.name;
+			}
+			let value = action.input;
+			const input_description = this.action_inputs[action.name];
+			if(input_description && typeof input_description.toMqtt == 'function'){
+				value = input_description.toMqtt(value);
+			}
+			this.adapter.publishMessage(`${this.id}/set`, {
+				[mqtt_property]: value,
+			});
+		}
+		catch(err){
+			console.error("caught error in performAction: ", err);
+		}
 		action.finish();
 	}
     
@@ -4413,6 +4502,11 @@ class MqttProperty extends Property {
         }
         
         this.name = wt_id; //name;
+        // The plain property name (e.g. "data_transmission"), without the "z2m-<ieee>-" prefix that this.name carries.
+        this.short_name = name;
+        if(name.startsWith(device.id + '-')){
+            this.short_name = name.substring(device.id.length + 1);
+        }
         this.title = propertyDescription.title;
 		this.options = propertyDescription;
         this.value = propertyDescription.value;
@@ -4453,9 +4547,9 @@ class MqttProperty extends Property {
             
             this.value = value;
         
-            if(this.name == "data_transmission" || this.name == "data_blur"){
+            if(this.short_name == "data_transmission" || this.short_name == "data_blur"){
                 try{
-                    this.device.adapter.persistent_data.devices_overview[this.device.id]['appendages'][this.name]['value'] = value;
+                    this.device.adapter.persistent_data.devices_overview[this.device.id]['appendages'][this.short_name]['value'] = value;
                     this.device.adapter.save_persistent_data();
                 }
                 catch(err){
@@ -4471,7 +4565,7 @@ class MqttProperty extends Property {
     						toMqtt = identity
     					} = this.options;
 
-    					if (typeof this.options["type"] == "string" && this.options["title"] == "Color") { // https://github.com/EirikBirkeland/hex-to-xy
+    					if (typeof updatedValue == "string" && (this.options["title"] == "Color" || this.options["@type"] == "ColorProperty")) { // https://github.com/EirikBirkeland/hex-to-xy
     						if (this.device.adapter.config.debug) {
                                 console.log("color to set: " + updatedValue);
                             }
@@ -4509,16 +4603,18 @@ class MqttProperty extends Property {
 
                         // Publish to Zigbee network
                         // TODO: do no send if value is null?
-                        if(this.name != "data_transmission" && this.name != "data_blur" && updatedValue != null){ // all properties except the data_transmission property
+                        if(this.short_name != "data_transmission" && this.short_name != "data_blur" && updatedValue != null){ // all properties except the data_transmission property
+                            // Exposes-generated properties carry the Z2M property name in options.property. Others (e.g. from devices.js) use their own name.
+                            const mqtt_property = (typeof this.options.property == 'string' && this.options.property.length) ? this.options.property : this.short_name;
                             if (this.device.adapter.config.debug) {
-                                console.log("sending '" + updatedValue + "' to Z2M via toMqtt:", {[this.options.property]: toMqtt(updatedValue),});
+                                console.log("sending '" + updatedValue + "' to Z2M via toMqtt:", {[mqtt_property]: toMqtt(updatedValue),});
                             }
                             //if(this.device.adapter.config.virtual_brightness_alternative && this.name == "brightness"){
                             //    console.log("not sending manipulated brightness value back to Zigbee device");
                             //}
                             //else{
             					this.device.adapter.publishMessage(`${this.device.id}/set`, {
-            						[this.options.property]: toMqtt(updatedValue),
+            						[mqtt_property]: toMqtt(updatedValue),
             					});
                             //}
                         }
@@ -4579,6 +4675,9 @@ function HEXtoXY(hex) { // thanks to https://stackoverflow.com/questions/2028340
 	var green = parseInt(aRgbHex[1], 16);
 	var blue = parseInt(aRgbHex[2], 16);
 
+	red = red / 255; // normalise to 0-1 before gamma correction
+	green = green / 255;
+	blue = blue / 255;
 	red = (red > 0.04045) ? Math.pow((red + 0.055) / (1.0 + 0.055), 2.4) : (red / 12.92);
 	green = (green > 0.04045) ? Math.pow((green + 0.055) / (1.0 + 0.055), 2.4) : (green / 12.92);
 	blue = (blue > 0.04045) ? Math.pow((blue + 0.055) / (1.0 + 0.055), 2.4) : (blue / 12.92);
@@ -4666,7 +4765,7 @@ function colourNameToHex(colour)
     "firebrick":"#b22222","floral white":"#fffaf0","forest green":"#228b22","fuchsia":"#ff00ff",
     "gainsboro":"#dcdcdc","ghostwhite":"#f8f8ff","gold":"#ffd700","golden rod":"#daa520","gray":"#808080","green":"#008000","green yellow":"#adff2f",
     "honeydew":"#f0fff0","hot pink":"#ff69b4",
-    "indian red ":"#cd5c5c","indigo":"#4b0082","ivory":"#fffff0","khaki":"#f0e68c",
+    "indian red":"#cd5c5c","indigo":"#4b0082","ivory":"#fffff0","khaki":"#f0e68c",
     "lavender":"#e6e6fa","lavender blush":"#fff0f5","lawn green":"#7cfc00","lemon chiffon":"#fffacd","light blue":"#add8e6","light coral":"#f08080","light cyan":"#e0ffff","light goldenrod yellow":"#fafad2",
     "light grey":"#d3d3d3","light green":"#90ee90","light pink":"#ffb6c1","light salmon":"#ffa07a","light sea green":"#20b2aa","light sky blue":"#87cefa","light slate gray":"#778899","light steel blue":"#b0c4de",
     "light yellow":"#ffffe0","lime":"#00ff00","lime green":"#32cd32","linen":"#faf0e6",
@@ -4708,7 +4807,7 @@ function rand_hex(n) {
             rs += Math.random().toString(16).slice(2);
         }
         if(r > 0){
-            rs += Math.random().toString(16).slice(2,i);
+            rs += Math.random().toString(16).slice(2, 2 + r);
         }
     }
     return "0x" + rs;
@@ -4718,13 +4817,13 @@ function rand_hex(n) {
 function generate_security_key(){
     // e.g. [7, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 11, 12, 13]
     try{
-        const secret = Array.from({length: 16}, () => crypto.randomInt(255));
+        const secret = Array.from({length: 16}, () => crypto.randomInt(256));
         return secret;
     }
     catch(e){
         console.log("Error while generating cryptographic Zigbee security key: " + e);
         console.log("Fallback: generating a less secure key.");
-        const secret = Array.from({length: 16}, () => Math.floor(Math.random() * 255));
+        const secret = Array.from({length: 16}, () => Math.floor(Math.random() * 256));
         return secret;
     }
     

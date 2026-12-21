@@ -28,6 +28,7 @@
             this.updating_z2m = false;
 			this.previous_map_data = "";
             this.all_things = {};
+            this.last_devices_json = null; // used to only rebuild the devices list when it changed
             this.title_lookup_table = {};
 
 			this.busy_doing_poll = false;
@@ -93,6 +94,7 @@
 				return;
 			}
             this.view.innerHTML = this.content;
+            this.last_devices_json = null; // the list element is new and empty, so it must be filled again
 
 
             try{
@@ -167,6 +169,12 @@
 					if(this.debug){
                         console.log("zigbee2mqtt debug: update-map response: ", body);
                     }
+					// If a new map was refused because the last request was too recent, show the last map again instead of waiting forever
+					if(typeof body.status == 'string' && body.status.indexOf('once every 3 minutes') != -1){
+						this.flash_message(body.status);
+						this.previous_map_data = ""; // lets the next poll redraw the last known map
+						this.view.querySelector('#extension-zigbee2mqtt-adapter-update-map-button').disabled = false;
+					}
 					//document.getElementById("extension-zigbee2mqtt-adapter-graphviz-container").innerHTML = body.status;
 
 		        }).catch((err) => {
@@ -276,7 +284,7 @@
 				find_radio_wizard_start_button_el.addEventListener('click', () => {
 	            	this.view.querySelector('#extension-zigbee2mqtt-adapter-find-zigbee-radio-container').classList.remove('extension-zigbee2mqtt-adapter-hidden');
 					this.view.querySelector('#extension-zigbee2mqtt-adapter-find-zigbee-radio-success').classList.add('extension-zigbee2mqtt-adapter-hidden');
-					this.view.querySelector('#extension-zigbee2mqtt-adapter-find-zigbee-radio-step2').classList.remove('extension-zigbee2mqtt-adapter-hidden');
+					this.view.querySelector('#extension-zigbee2mqtt-adapter-find-zigbee-radio-step1').classList.remove('extension-zigbee2mqtt-adapter-hidden');
 					this.view.querySelector('#extension-zigbee2mqtt-adapter-find-zigbee-radio-step2').classList.add('extension-zigbee2mqtt-adapter-hidden');
 					this.view.querySelector('#extension-zigbee2mqtt-adapter-find-zigbee-radio-failed').classList.add('extension-zigbee2mqtt-adapter-hidden');
 					this.populate_zigbee_radios_list();
@@ -335,7 +343,7 @@
 						}
 	                    if(typeof body['state'] == 'boolean' && body['state'] == true){
 	                        if(this.debug){
-								console.log("zigbee2mqtt debug: USB stick was succesfully detected");
+								console.log("zigbee2mqtt debug: USB stick was successfully detected");
 							}
 							this.view.querySelector('#extension-zigbee2mqtt-adapter-find-zigbee-radio-step1').classList.add('extension-zigbee2mqtt-adapter-hidden');
 	                        this.view.querySelector('#extension-zigbee2mqtt-adapter-find-zigbee-radio-step2').classList.add('extension-zigbee2mqtt-adapter-hidden');
@@ -653,7 +661,7 @@
 				if(typeof body['updating_firmware'] == 'boolean' && body['updating_firmware'] == false){ // this occurs when Z2M sends a message to /bridge/response/device/ota_update/update, which signals a big change in the status of the firmware update progress. E,g, that it finished.
 
 					if(body['update_result']['status'] == 'ok'){
-						this.flash_message("Firmware updated succesfully");
+						this.flash_message("Firmware updated successfully");
 					}
 					else if(body['update_result']['status'] == 'error'){
                         if(this.debug){
@@ -721,7 +729,7 @@
 		        this.updating_z2m = true;
 
 				if(list2){
-                    list2.innerHTML = '<div style="margin:4rem auto;padding:2rem;max-width:40rem;text-align:center; background-color:rgba(0,0,0,.1);border-radius:10px"><h2>Still installing...</h2><br/><div class="extension-zigbee2mqtt-adapter-spinner"><div></div><div></div><div></div><div></div></div><br/><p>It takes about 30 minutes for Zigbee2MQTT to be fully downloaded and installed.</p><p>Come back a little later. If this message is gone, that means the intallation has finished.</p><p style="font-style:italic">Do not power-off or restart this controller until installation is complete!</p></div>';
+                    list2.innerHTML = '<div style="margin:4rem auto;padding:2rem;max-width:40rem;text-align:center; background-color:rgba(0,0,0,.1);border-radius:10px"><h2>Still installing...</h2><br/><div class="extension-zigbee2mqtt-adapter-spinner"><div></div><div></div><div></div><div></div></div><br/><p>It takes about 30 minutes for Zigbee2MQTT to be fully downloaded and installed.</p><p>Come back a little later. If this message is gone, that means the installation has finished.</p><p style="font-style:italic">Do not power-off or restart this controller until installation is complete!</p></div>';
 				    return;
 				}
                 else{
@@ -763,8 +771,15 @@
             }
 			*/
 
-			if(typeof body.devices != 'undefined' && Array.isArray(body.devices)){
-				this.regenerate_items(body.devices);
+			// 'init' sends the devices as an object, 'poll' as a list. Only rebuild the list when something changed,
+			// otherwise the 3-second poll closes any update or delete dialog the user has open.
+			if(typeof body.devices == 'object' && body.devices != null){
+				const devices_list = Array.isArray(body.devices) ? body.devices : Object.values(body.devices);
+				const devices_json = JSON.stringify(devices_list);
+				if(devices_json != this.last_devices_json){
+					this.last_devices_json = devices_json;
+					this.regenerate_items(devices_list);
+				}
 			}
 
 
@@ -860,7 +875,7 @@
 							else if(icon_name.toLowerCase().includes("hornbach")){
 								icon_name = "HORNBACH";
 							}
-							else if(icon_name.toLowerCase().includes("smart") && icon_name.toLowerCase().includes("smart")){
+							else if(icon_name.toLowerCase().includes("eco") && icon_name.toLowerCase().includes("smart")){
 								icon_name = "ECOSMART";
 							}
 							else if(icon_name.toLowerCase().includes("develco")){
@@ -1018,7 +1033,7 @@
 						// Send update request to backend
 						window.API.postJson(
 							`/extensions/${this.id}/api/ajax`,
-							{'action':'update-device','zigbee_id':event.target.dataset.zigbee_id}
+							{'action':'update-device','zigbee_id':target.dataset.zigbee_id}
 						).then((body) => {
                             if(this.debug){
 							    //console.log("Update item reaction: ");
@@ -1059,7 +1074,7 @@
                                     console.log("delete zigbee item reaction: ", body);
                                 }
                                 if(body['status'] == 'ok'){
-                                    parent3.classList.add(".extension-zigbee2mqtt-adapter-hidden");
+                                    parent3.classList.add("extension-zigbee2mqtt-adapter-hidden");
                                 }
 
     						}).catch((err) => {
@@ -1191,7 +1206,7 @@
 			const list = document.getElementById('extension-zigbee2mqtt-adapter-list');
 			const original = document.getElementById('extension-zigbee2mqtt-adapter-original-item');
 
-			if(typeof list == 'undefined'){
+			if(list == null){
                 //console.log("Error, Zigbee2MQTT main devices list was undefined");
 			    return;
 			}
@@ -1201,10 +1216,14 @@
                 if( typeof items[item]['update'] != 'undefined' ){
                     if( typeof items[item]['update']['state'] != 'undefined' ){
                         if(items[item]['update']['state'] == 'updating'){
-                            const clone_progress_bar = list.querySelectorAll('.extension-zigbee2mqtt-adapter-item-' + items[item]['zigbee_id'] + " .extension-zigbee2mqtt-adapter-update-progress-bar")[0];
-                            clone_progress_bar.style.width = items[item]['update']['progress'] + "%";
-                            const clone_progress_bar_percentage = list.querySelectorAll('.extension-zigbee2mqtt-adapter-item-' + items[item]['zigbee_id'] + " .extension-zigbee2mqtt-adapter-update-progress-bar-percentage")[0];
-                            clone_progress_bar_percentage.innerText = items[item]['update']['progress'] + "%";
+                            const clone_progress_bar = list.querySelector('.extension-zigbee2mqtt-adapter-item-' + items[item]['zigbee_id'] + " .extension-zigbee2mqtt-adapter-update-progress-bar");
+                            if(clone_progress_bar){
+                                clone_progress_bar.style.width = items[item]['update']['progress'] + "%";
+                            }
+                            const clone_progress_bar_percentage = list.querySelector('.extension-zigbee2mqtt-adapter-item-' + items[item]['zigbee_id'] + " .extension-zigbee2mqtt-adapter-update-progress-bar-percentage");
+                            if(clone_progress_bar_percentage){
+                                clone_progress_bar_percentage.innerText = items[item]['update']['progress'] + "%";
+                            }
     					}
                     }
                 }
@@ -1221,7 +1240,11 @@
 					document.body.appendChild(flash_message_el);
 				}
 				if(flash_message_el){
-					flash_message_el.innerHTML = '<h3>' + message + '</h3>';
+					// textContent, not innerHTML: messages can contain text from Zigbee2MQTT or USB device names
+					flash_message_el.innerHTML = '';
+					const flash_message_h3_el = document.createElement('h3');
+					flash_message_h3_el.textContent = message;
+					flash_message_el.appendChild(flash_message_h3_el);
 					setTimeout(() => {
 						flash_message_el.innerHTML = '';
 					},3000);
