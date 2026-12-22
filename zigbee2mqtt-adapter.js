@@ -70,10 +70,6 @@ class ZigbeeMqttAdapter extends Adapter {
 		//
         
 		super(addonManager, 'ZigbeeMqttAdapter', manifest.name);
-		console.log("--");
-		console.log("manifest: ");
-		console.log(manifest);
-		console.log("--");
 		
 		this.config = manifest.moziot.config;
         this.ready = false;
